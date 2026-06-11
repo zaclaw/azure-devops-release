@@ -14,11 +14,12 @@ Environment variables:
   PORT_TOP             - Max releases per project (default 100)
 """
 
+import asyncio
 import base64
 import os
 import sys
 
-import requests
+import aiohttp
 
 # ---- Config from env ----
 ADO_ORG = os.environ.get("ADO_ORG", "").strip()
@@ -38,21 +39,22 @@ def ado_headers():
     return {"Authorization": f"Basic {b64}", "Accept": "application/json"}
 
 
-def get_port_access_token():
+async def get_port_access_token(session):
     """Get access token from Port using client credentials."""
     global PORT_ACCESS_TOKEN
     if not PORT_CLIENT_ID or not PORT_CLIENT_SECRET:
         return False
     auth_url = "https://api.getport.io/v1/auth/access_token"
     try:
-        r = requests.post(
+        async with session.post(
             auth_url,
             json={"clientId": PORT_CLIENT_ID, "clientSecret": PORT_CLIENT_SECRET},
-            timeout=30,
-        )
-        r.raise_for_status()
-        PORT_ACCESS_TOKEN = r.json().get("accessToken")
-        return bool(PORT_ACCESS_TOKEN)
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as r:
+            r.raise_for_status()
+            data = await r.json()
+            PORT_ACCESS_TOKEN = data.get("accessToken")
+            return bool(PORT_ACCESS_TOKEN)
     except Exception as e:
         print(f"❌ Port auth error: {e}", file=sys.stderr)
         return False
@@ -64,19 +66,22 @@ def port_headers():
     return {"Authorization": f"Bearer {PORT_ACCESS_TOKEN}", "Content-Type": "application/json"}
 
 
-def get_all_projects():
+async def get_all_projects(session):
     """Get all projects from the Azure DevOps organization."""
     url = f"https://dev.azure.com/{ADO_ORG}/_apis/projects?api-version=7.1"
     try:
-        r = requests.get(url, headers=ado_headers(), timeout=30)
-        r.raise_for_status()
-        return r.json().get("value", [])
-    except requests.exceptions.RequestException as e:
+        async with session.get(
+            url, headers=ado_headers(), timeout=aiohttp.ClientTimeout(total=30)
+        ) as r:
+            r.raise_for_status()
+            data = await r.json()
+            return data.get("value", [])
+    except aiohttp.ClientError as e:
         print(f"❌ Error fetching projects: {e}", file=sys.stderr)
         return []
 
 
-def get_releases(project_name_or_id, top=100):
+async def get_releases(session, project_name_or_id, top=100):
     """
     List releases for a project, with environments expanded.
     Uses vsrm.dev.azure.com for the Release API.
@@ -86,10 +91,13 @@ def get_releases(project_name_or_id, top=100):
         f"?api-version=7.1&$top={top}&$expand=environments"
     )
     try:
-        r = requests.get(url, headers=ado_headers(), timeout=60)
-        r.raise_for_status()
-        return r.json().get("value", [])
-    except requests.exceptions.RequestException as e:
+        async with session.get(
+            url, headers=ado_headers(), timeout=aiohttp.ClientTimeout(total=60)
+        ) as r:
+            r.raise_for_status()
+            data = await r.json()
+            return data.get("value", [])
+    except aiohttp.ClientError as e:
         print(f"❌ Error fetching releases for {project_name_or_id}: {e}", file=sys.stderr)
         return []
 
@@ -146,7 +154,7 @@ def build_release_payload(project, release):
     }
 
 
-def send_to_webhook(payload):
+async def send_to_webhook(session, payload):
     """POST payload to PORT_WEBHOOK_URL with optional Port Bearer token."""
     if not PORT_WEBHOOK_URL:
         return False, "PORT_WEBHOOK_URL not set"
@@ -154,14 +162,19 @@ def send_to_webhook(payload):
     if PORT_ACCESS_TOKEN:
         headers["Authorization"] = f"Bearer {PORT_ACCESS_TOKEN}"
     try:
-        r = requests.post(PORT_WEBHOOK_URL, headers=headers, json=payload, timeout=30)
-        r.raise_for_status()
-        return True, None
-    except requests.exceptions.RequestException as e:
+        async with session.post(
+            PORT_WEBHOOK_URL,
+            headers=headers,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as r:
+            r.raise_for_status()
+            return True, None
+    except aiohttp.ClientError as e:
         return False, str(e)
 
 
-def main():
+async def main():
     if not ADO_PAT:
         print("❌ ADO_PAT is required.", file=sys.stderr)
         sys.exit(1)
@@ -172,49 +185,50 @@ def main():
         print("❌ PORT_CLIENT_ID and PORT_CLIENT_SECRET are required.", file=sys.stderr)
         sys.exit(1)
 
-    if PORT_WEBHOOK_URL:
-        if not get_port_access_token():
-            print("⚠️ Could not get Port token; webhook may still work if it does not require auth.", file=sys.stderr)
-        else:
-            print("✅ Port authentication successful.")
-    else:
-        get_port_access_token()
-        print("ℹ️ PORT_WEBHOOK_URL not set; only Port auth was verified. Set PORT_WEBHOOK_URL to send data.", file=sys.stderr)
-
-    projects = get_all_projects()
-    if not projects:
-        print("❌ No projects found. Check ADO_ORG and ADO_PAT.", file=sys.stderr)
-        sys.exit(1)
-    print(f"📁 Found {len(projects)} project(s).")
-
-    total_releases = 0
-    total_sent = 0
-    errors = 0
-
-    for project in projects:
-        project_name = project.get("name") or project.get("id")
-        print(f"\n🏗️ Project: {project_name}")
-        releases = get_releases(project_name, top=PORT_TOP)
-        print(f"   Releases: {len(releases)}")
-        total_releases += len(releases)
-
-        for release in releases:
-            payload = build_release_payload(project, release)
-            if PORT_WEBHOOK_URL:
-                ok, err = send_to_webhook(payload)
-                if ok:
-                    total_sent += 1
-                    print(f"   ✅ Sent release {release.get('id')} ({release.get('name', '')[:50]})")
-                else:
-                    errors += 1
-                    print(f"   ❌ Webhook failed for release {release.get('id')}: {err}", file=sys.stderr)
+    async with aiohttp.ClientSession() as session:
+        if PORT_WEBHOOK_URL:
+            if not await get_port_access_token(session):
+                print("⚠️ Could not get Port token; webhook may still work if it does not require auth.", file=sys.stderr)
             else:
-                total_sent += 1  # counted, not sent
+                print("✅ Port authentication successful.")
+        else:
+            await get_port_access_token(session)
+            print("ℹ️ PORT_WEBHOOK_URL not set; only Port auth was verified. Set PORT_WEBHOOK_URL to send data.", file=sys.stderr)
 
-    print(f"\n🎉 Done. Total releases: {total_releases}. Sent to webhook: {total_sent}. Errors: {errors}.")
-    if errors:
-        sys.exit(1)
+        projects = await get_all_projects(session)
+        if not projects:
+            print("❌ No projects found. Check ADO_ORG and ADO_PAT.", file=sys.stderr)
+            sys.exit(1)
+        print(f"📁 Found {len(projects)} project(s).")
+
+        total_releases = 0
+        total_sent = 0
+        errors = 0
+
+        for project in projects:
+            project_name = project.get("name") or project.get("id")
+            print(f"\n🏗️ Project: {project_name}")
+            releases = await get_releases(session, project_name, top=PORT_TOP)
+            print(f"   Releases: {len(releases)}")
+            total_releases += len(releases)
+
+            for release in releases:
+                payload = build_release_payload(project, release)
+                if PORT_WEBHOOK_URL:
+                    ok, err = await send_to_webhook(session, payload)
+                    if ok:
+                        total_sent += 1
+                        print(f"   ✅ Sent release {release.get('id')} ({release.get('name', '')[:50]})")
+                    else:
+                        errors += 1
+                        print(f"   ❌ Webhook failed for release {release.get('id')}: {err}", file=sys.stderr)
+                else:
+                    total_sent += 1  # counted, not sent
+
+        print(f"\n🎉 Done. Total releases: {total_releases}. Sent to webhook: {total_sent}. Errors: {errors}.")
+        if errors:
+            sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
